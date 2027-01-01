@@ -1,0 +1,75 @@
+name: Auto Publish Steam Deck Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'release-request.json'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download binary zip from Drive & verify SHA-256
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          with open("release-request.json", encoding="utf-8") as f:
+              req = json.load(f)
+          ver = str(req["version"]).strip()
+          tag = str(req.get("tag") or f"v{ver}").strip()
+          asset = str(req["asset"]).strip()
+          drive_id = str(req["drive_file_id"]).strip()
+          want_sha = str(req["sha256"]).strip().lower()
+          want_size = int(req["size"])
+          notes = str(req.get("notes") or f"회색바위 5 {tag} Steam Deck 릴리즈")
+
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "version": ver,
+                  "tag": tag,
+                  "asset": asset,
+                  "sha256": want_sha,
+                  "size": want_size,
+                  "notes": notes,
+              }, f, ensure_ascii=False)
+              f.write("\n")
+
+          def verify():
+              if not os.path.isfile(asset) or os.path.getsize(asset) != want_size:
+                  return False
+              got = subprocess.check_output(["sha256sum", asset], text=True).split()[0].lower()
+              return got == want_sha
+
+          url = f"https://drive.usercontent.google.com/download?id={drive_id}&export=download&confirm=t"
+          subprocess.run(["curl", "-fsSL", "-L", url, "-o", asset], check=False)
+          if not verify():
+              subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gdown"], check=True)
+              subprocess.run(["gdown", f"https://drive.google.com/uc?id={drive_id}", "-O", asset], check=True)
+          if not verify():
+              raise SystemExit(f"SHA-256 or size verification failed for {asset}")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as envf:
+              envf.write(f"REL_TAG={tag}\n")
+              envf.write(f"REL_ASSET={asset}\n")
+              envf.write(f"REL_NOTES={notes}\n")
+          print(f"Verified {asset} ({want_size} bytes, sha256={want_sha})")
+          PY
+
+      - name: Publish GitHub Release (binary zip + version.json only)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" "$REL_ASSET" version.json --clobber
+            gh release edit "$REL_TAG" --title "회색바위 5 ${REL_TAG}" --notes "$REL_NOTES" --latest
+          else
+            gh release create "$REL_TAG" "$REL_ASSET" version.json \
+              --title "회색바위 5 ${REL_TAG}" --notes "$REL_NOTES" --latest
+          fi
